@@ -1,0 +1,792 @@
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { APIProvider, Map, useMap, useMapsLibrary } from '@vis.gl/react-google-maps'
+import {
+  Activity,
+  AlertTriangle,
+  BatteryMedium,
+  Leaf,
+  Loader2,
+  Route as RouteIcon,
+  Truck,
+  Zap,
+} from 'lucide-react'
+import { FLEET, HUB_DATA, PAYLOAD_PER_STOP } from './data/fleetAndHubs'
+import type {
+  HubData,
+  RawRouteStats,
+  RouteError,
+  RouteResult,
+  Stop,
+  Vehicle,
+  VehicleKey,
+  VehicleMetrics,
+} from './types'
+
+function renderVehicleIcon(id: VehicleKey) {
+  switch (id) {
+    case 'ev-light':
+      return <BatteryMedium className="w-5 h-5 text-slate-400" />
+    case 'ev-heavy':
+      return <Truck className="w-5 h-5 text-slate-400" />
+    case 'ev-reefer':
+      return <Leaf className="w-5 h-5 text-slate-400" />
+    case 'diesel-legacy':
+      return <AlertTriangle className="w-5 h-5 text-slate-400" />
+  }
+}
+
+function formatMetrics(raw: RawRouteStats, vehicle: Vehicle): VehicleMetrics {
+  return {
+    dist: raw.distanceKm.toFixed(1),
+    time: raw.timeMin,
+    cost: Math.floor(raw.distanceKm * vehicle.costPerKm),
+    co2: (raw.distanceKm * vehicle.co2PerKm).toFixed(1),
+  }
+}
+
+function extractRouteStats(res: google.maps.DirectionsResult): RawRouteStats {
+  const route = res.routes[0]
+  if (!route) return { distanceKm: 0, timeMin: 0 }
+
+  let distMeters = 0
+  let durationSec = 0
+  for (const leg of route.legs) {
+    distMeters += leg.distance?.value ?? 0
+    durationSec += leg.duration?.value ?? 0
+  }
+
+  return {
+    distanceKm: distMeters / 1000,
+    timeMin: Math.floor(durationSec / 60),
+  }
+}
+
+interface MapControllerProps {
+  activeCityData: HubData | null
+}
+
+function MapController({ activeCityData }: MapControllerProps) {
+  const map = useMap()
+  const hasAnimatedIn = useRef(false)
+
+  useEffect(() => {
+    if (!map) return
+
+    const timeouts: number[] = []
+    const intervals: number[] = []
+
+    const scheduleTimeout = (fn: () => void, ms: number) => {
+      const id = window.setTimeout(fn, ms)
+      timeouts.push(id)
+    }
+
+    const scheduleInterval = (fn: () => void, ms: number) => {
+      const id = window.setInterval(fn, ms)
+      intervals.push(id)
+      return id
+    }
+
+    if (!activeCityData) {
+      map.setCenter({ lat: 21.1458, lng: 79.0882 })
+      map.setZoom(5)
+      hasAnimatedIn.current = false
+      return
+    }
+
+    const zoomInToCity = () => {
+      let z = map.getZoom() ?? 6
+      const id = scheduleInterval(() => {
+        if (z >= 12) {
+          window.clearInterval(id)
+        } else {
+          z += 1
+          map.setZoom(z)
+        }
+      }, 120)
+    }
+
+    if (!hasAnimatedIn.current) {
+      hasAnimatedIn.current = true
+      scheduleTimeout(() => {
+        map.panTo(activeCityData.depot)
+        scheduleTimeout(zoomInToCity, 600)
+      }, 300)
+    } else {
+      let currentZoom = map.getZoom() ?? 12
+      const zoomOutId = scheduleInterval(() => {
+        if (currentZoom <= 6) {
+          window.clearInterval(zoomOutId)
+          map.panTo(activeCityData.depot)
+          scheduleTimeout(zoomInToCity, 1000)
+        } else {
+          currentZoom -= 1
+          map.setZoom(currentZoom)
+        }
+      }, 80)
+    }
+
+    return () => {
+      timeouts.forEach((id) => window.clearTimeout(id))
+      intervals.forEach((id) => window.clearInterval(id))
+    }
+  }, [map, activeCityData])
+
+  return null
+}
+
+interface DualRoutingEngineProps {
+  activeCityData: HubData | null
+  selectedStopIds: string[]
+  requestKey: string | null
+  onResult: (result: RouteResult) => void
+  onError: (error: RouteError) => void
+}
+
+function DualRoutingEngine({
+  activeCityData,
+  selectedStopIds,
+  requestKey,
+  onResult,
+  onError,
+}: DualRoutingEngineProps) {
+  const map = useMap()
+  const routesLibrary = useMapsLibrary('routes')
+
+  useEffect(() => {
+    if (!map || !routesLibrary || !activeCityData || !requestKey || selectedStopIds.length < 2) {
+      return
+    }
+
+    let isCancelled = false
+    let rafId: number | null = null
+    const markers: google.maps.Marker[] = []
+    let animatedLine: google.maps.Polyline | null = null
+
+    const directionsService = new routesLibrary.DirectionsService()
+    const infoWindow = new google.maps.InfoWindow()
+
+    const naiveRenderer = new routesLibrary.DirectionsRenderer({
+      map,
+      suppressMarkers: true,
+      polylineOptions: {
+        strokeOpacity: 0,
+        zIndex: 10,
+        icons: [
+          {
+            icon: {
+              path: 'M 0,-1 0,1',
+              strokeOpacity: 1,
+              strokeColor: '#94a3b8',
+              strokeWeight: 3,
+              scale: 1,
+            },
+            offset: '0',
+            repeat: '15px',
+          },
+        ],
+      },
+    })
+
+    const selectedStops: Stop[] = selectedStopIds
+      .map((id) => activeCityData.stops.find((s) => s.id === id))
+      .filter((s): s is Stop => Boolean(s))
+
+    const waypoints: google.maps.DirectionsWaypoint[] = selectedStops.map((stop) => ({
+      location: { lat: stop.lat, lng: stop.lng },
+      stopover: true,
+    }))
+
+    const requestBase: google.maps.DirectionsRequest = {
+      origin: activeCityData.depot,
+      destination: activeCityData.depot,
+      waypoints,
+      travelMode: google.maps.TravelMode.DRIVING,
+    }
+
+    Promise.all([
+      directionsService.route({ ...requestBase, optimizeWaypoints: false }),
+      directionsService.route({ ...requestBase, optimizeWaypoints: true }),
+    ])
+      .then(([naiveRes, optRes]) => {
+        if (isCancelled) return
+
+        naiveRenderer.setDirections(naiveRes)
+
+        const optRoute = optRes.routes[0]
+        if (optRoute) {
+          const legs = optRoute.legs
+          const order = optRoute.waypoint_order
+
+          const depotMarker = new google.maps.Marker({
+            position: legs[0].start_location,
+            map,
+            label: {
+              text: '1',
+              color: 'white',
+              fontSize: '14px',
+              fontWeight: '700',
+              fontFamily: 'Outfit',
+            },
+            icon: {
+              path: google.maps.SymbolPath.CIRCLE,
+              fillColor: '#0f172a',
+              fillOpacity: 1,
+              strokeWeight: 2,
+              strokeColor: '#ffffff',
+              scale: 14,
+            },
+            zIndex: 100,
+          })
+
+          depotMarker.addListener('click', () => {
+            infoWindow.setContent(
+              `<div style="padding:6px; font-family:'Outfit', sans-serif; color:#0f172a; font-weight:700; font-size:14px;">${activeCityData.depot.name}<br/><span style="font-size:12px; color:#64748b; font-weight:normal;">Base Station</span></div>`,
+            )
+            infoWindow.open(map, depotMarker)
+          })
+          markers.push(depotMarker)
+
+          for (let i = 0; i < legs.length - 1; i += 1) {
+            const stopData = selectedStops[order[i]]
+            if (!stopData) continue
+
+            const marker = new google.maps.Marker({
+              position: legs[i].end_location,
+              map,
+              label: {
+                text: String(i + 2),
+                color: 'white',
+                fontSize: '12px',
+                fontWeight: '600',
+                fontFamily: 'Outfit',
+              },
+              icon: {
+                path: google.maps.SymbolPath.CIRCLE,
+                fillColor: '#3b82f6',
+                fillOpacity: 1,
+                strokeWeight: 2,
+                strokeColor: '#ffffff',
+                scale: 12,
+              },
+              zIndex: 90 - i,
+            })
+
+            marker.addListener('click', () => {
+              infoWindow.setContent(
+                `<div style="padding:8px; font-family:'Outfit', sans-serif; min-width: 140px;">
+                  <div style="font-weight:700; font-size:15px; color:#0f172a; margin-bottom:4px;">${stopData.name}</div>
+                  <div style="font-size:12px; color:#64748b; display: flex; justify-content: space-between;">
+                    <span>Sequence: #${i + 2}</span>
+                    <span style="font-weight:700; color:#0f172a;">${PAYLOAD_PER_STOP} kg</span>
+                  </div>
+                </div>`,
+              )
+              infoWindow.open(map, marker)
+            })
+            markers.push(marker)
+          }
+
+          animatedLine = new google.maps.Polyline({
+            map,
+            strokeColor: '#0f172a',
+            strokeWeight: 5,
+            strokeOpacity: 0.85,
+            zIndex: 50,
+            path: [],
+          })
+
+          const fullPath: google.maps.LatLng[] = []
+          for (const leg of optRoute.legs) {
+            for (const step of leg.steps) {
+              step.path?.forEach((p) => fullPath.push(p))
+            }
+          }
+
+          let currentStep = 0
+          const animationSpeed = Math.max(2, Math.floor(fullPath.length / 45))
+
+          const drawFrame = () => {
+            if (isCancelled || !animatedLine) return
+            currentStep += animationSpeed
+            if (currentStep < fullPath.length) {
+              animatedLine.setPath(fullPath.slice(0, currentStep))
+              rafId = window.requestAnimationFrame(drawFrame)
+            } else {
+              animatedLine.setPath(fullPath)
+            }
+          }
+          rafId = window.requestAnimationFrame(drawFrame)
+        }
+
+        onResult({
+          key: requestKey,
+          naive: extractRouteStats(naiveRes),
+          optimized: extractRouteStats(optRes),
+        })
+      })
+      .catch((err: unknown) => {
+        if (isCancelled) return
+        const message =
+          err instanceof Error
+            ? err.message
+            : 'Routing request failed. Check your Maps API key and Directions API quota.'
+        onError({ key: requestKey, message })
+      })
+
+    return () => {
+      isCancelled = true
+      if (rafId !== null) window.cancelAnimationFrame(rafId)
+      infoWindow.close()
+      naiveRenderer.setMap(null)
+      markers.forEach((m) => m.setMap(null))
+      if (animatedLine) animatedLine.setMap(null)
+    }
+  }, [map, routesLibrary, activeCityData, selectedStopIds, requestKey, onResult, onError])
+
+  return null
+}
+
+const MAPS_API_KEY = import.meta.env.VITE_GOOGLE_MAPS_API_KEY
+
+export default function App() {
+  const [activeCity, setActiveCity] = useState<string | null>(null)
+  const [selectedVehicle, setSelectedVehicle] = useState<VehicleKey | null>(null)
+  const [selectedStops, setSelectedStops] = useState<string[]>([])
+  const [routeResult, setRouteResult] = useState<RouteResult | null>(null)
+  const [routeError, setRouteError] = useState<RouteError | null>(null)
+
+  const currentData = activeCity ? HUB_DATA[activeCity] : null
+  const activeFleet = selectedVehicle ? FLEET[selectedVehicle] : null
+
+  const requestKey =
+    currentData && selectedStops.length >= 2 && MAPS_API_KEY
+      ? `${activeCity}:${selectedStops.join(',')}`
+      : null
+
+  const activeResult = routeResult && routeResult.key === requestKey ? routeResult : null
+  const activeError = routeError && routeError.key === requestKey ? routeError.message : null
+  const isCalculating = Boolean(requestKey && !activeResult && !activeError)
+
+  const currentPayload = selectedStops.length * PAYLOAD_PER_STOP
+  const payloadExceeded = activeFleet ? currentPayload > activeFleet.capacity : false
+
+  const metrics = useMemo(() => {
+    if (!activeResult || !activeFleet) return null
+    const naive = formatMetrics(activeResult.naive, activeFleet)
+    const optimized = formatMetrics(activeResult.optimized, activeFleet)
+    const pctSaved =
+      activeResult.naive.distanceKm > 0
+        ? Math.round(
+            ((activeResult.naive.distanceKm - activeResult.optimized.distanceKm) /
+              activeResult.naive.distanceKm) *
+              100,
+          )
+        : 0
+    return { naive, optimized, pctSaved }
+  }, [activeResult, activeFleet])
+
+  const handleCityChange = (city: string) => {
+    setActiveCity(city)
+    setSelectedStops([])
+  }
+
+  const toggleStop = (id: string) => {
+    setSelectedStops((prev) =>
+      prev.includes(id) ? prev.filter((s) => s !== id) : [...prev, id],
+    )
+  }
+
+  return (
+    <div
+      className="h-screen w-screen bg-slate-50 flex flex-col lg:flex-row overflow-hidden text-slate-900 selection:bg-slate-200"
+      style={{ fontFamily: "'Outfit', sans-serif" }}
+    >
+      {/* LEFT SIDEBAR */}
+      <aside className="w-full lg:w-[440px] max-h-[55vh] lg:max-h-none bg-white border-b lg:border-b-0 lg:border-r border-slate-200 flex flex-col z-20 shadow-[4px_0_30px_-10px_rgba(0,0,0,0.1)] relative shrink-0">
+        <div className="px-6 lg:px-8 py-5 lg:py-6 border-b border-slate-200 bg-white">
+          <div className="flex items-center gap-3 mb-2">
+            <div className="p-2 bg-slate-900 rounded-lg text-white">
+              <RouteIcon className="w-6 h-6" strokeWidth={2.5} />
+            </div>
+            <h1 className="text-2xl font-bold tracking-tight text-slate-900">EcoRoute AI</h1>
+          </div>
+          <div className="inline-flex items-center gap-2 px-2.5 py-1 bg-slate-100 border border-slate-200 text-slate-600 rounded text-xs font-semibold tracking-widest uppercase">
+            <span
+              className={`w-2 h-2 rounded-full ${
+                activeCity && selectedVehicle
+                  ? 'bg-emerald-500 shadow-[0_0_8px_rgba(16,185,129,0.6)]'
+                  : 'bg-slate-400'
+              }`}
+            />
+            {activeCity && selectedVehicle ? 'Active Fleet Telemetry' : 'Awaiting Configuration'}
+          </div>
+        </div>
+
+        <div className="flex-1 overflow-y-auto px-6 lg:px-8 py-6 space-y-8 custom-scrollbar">
+          {/* Hub Selector */}
+          <div>
+            <label className="block text-xs font-semibold text-slate-500 uppercase tracking-widest mb-3">
+              Logistics Hub
+            </label>
+            <div className="grid grid-cols-2 gap-4">
+              {Object.keys(HUB_DATA).map((city) => {
+                const isSelected = activeCity === city
+                return (
+                  <button
+                    key={city}
+                    type="button"
+                    onClick={() => handleCityChange(city)}
+                    className={`group flex items-center justify-between h-24 rounded-xl border overflow-hidden text-left transition-all duration-200 ease-in-out ${
+                      isSelected
+                        ? 'border-slate-900 ring-2 ring-slate-900 shadow-md bg-slate-50'
+                        : 'border-slate-200 bg-white hover:border-slate-300 hover:bg-slate-50'
+                    }`}
+                  >
+                    <div className="relative z-10 p-4 h-full flex flex-col justify-center flex-1">
+                      <span className="text-[11px] font-semibold text-slate-500 uppercase tracking-widest leading-none mb-1.5">
+                        Zone
+                      </span>
+                      <span
+                        className={`text-base font-bold tracking-tight ${
+                          isSelected ? 'text-slate-900' : 'text-slate-700'
+                        }`}
+                      >
+                        {city.split(' ')[0]}
+                      </span>
+                    </div>
+                    <div
+                      className={`h-full w-24 p-1 flex items-center justify-center border-l transition-colors duration-200 ${
+                        isSelected
+                          ? 'border-slate-200 bg-white'
+                          : 'border-slate-100 bg-slate-50 group-hover:bg-white'
+                      }`}
+                    >
+                      <img
+                        src={HUB_DATA[city].mapImage}
+                        alt={`${city} map`}
+                        className={`w-full h-full object-contain opacity-90 transition-transform duration-300 ease-out ${
+                          isSelected
+                            ? 'scale-[1.3] opacity-100'
+                            : 'scale-110 group-hover:scale-125 group-hover:opacity-100'
+                        }`}
+                      />
+                    </div>
+                  </button>
+                )
+              })}
+            </div>
+          </div>
+
+          {/* Fleet Selector */}
+          <div>
+            <label className="block text-xs font-semibold text-slate-500 uppercase tracking-widest mb-3">
+              Assign Vehicle
+            </label>
+            <div className="grid grid-cols-2 gap-4">
+              {Object.values(FLEET).map((vehicle) => {
+                const isSelected = selectedVehicle === vehicle.id
+                return (
+                  <button
+                    key={vehicle.id}
+                    type="button"
+                    onClick={() => setSelectedVehicle(vehicle.id)}
+                    className={`group flex flex-col rounded-xl border overflow-hidden text-left transition-all duration-200 ease-in-out ${
+                      isSelected
+                        ? 'border-slate-900 ring-2 ring-slate-900 shadow-md'
+                        : 'border-slate-200 bg-white hover:border-slate-300 hover:bg-slate-50'
+                    }`}
+                  >
+                    <div className="h-20 w-full overflow-hidden bg-slate-100 relative border-b border-slate-100">
+                      <img
+                        src={vehicle.image}
+                        alt={vehicle.name}
+                        className={`w-full h-full object-cover transition-transform duration-500 ease-out ${
+                          isSelected ? 'scale-105' : 'scale-100 group-hover:scale-105'
+                        }`}
+                      />
+                      <div className="absolute inset-0 bg-slate-900/5 mix-blend-multiply" />
+                    </div>
+                    <div
+                      className={`p-3.5 transition-colors duration-200 ${
+                        isSelected ? 'bg-slate-50' : 'bg-white'
+                      }`}
+                    >
+                      <div className="flex justify-between items-center mb-1.5">
+                        <span
+                          className={`text-sm font-bold tracking-tight ${
+                            isSelected ? 'text-slate-900' : 'text-slate-700'
+                          }`}
+                        >
+                          {vehicle.name}
+                        </span>
+                        {renderVehicleIcon(vehicle.id)}
+                      </div>
+                      <div
+                        className="text-[11px] font-semibold text-slate-500 flex justify-between uppercase tracking-widest"
+                        style={{ fontFamily: "'JetBrains Mono', monospace" }}
+                      >
+                        <span className={payloadExceeded && isSelected ? 'text-rose-600 font-bold' : ''}>
+                          {vehicle.capacity}kg
+                        </span>
+                        <span>₹{vehicle.costPerKm}/km</span>
+                      </div>
+                    </div>
+                  </button>
+                )
+              })}
+            </div>
+          </div>
+
+          {/* Payload Monitor */}
+          <div
+            className={`transition-opacity duration-300 ${
+              activeFleet ? 'opacity-100' : 'opacity-40 pointer-events-none'
+            }`}
+          >
+            <div className="flex justify-between items-center mb-3">
+              <label className="block text-xs font-semibold text-slate-500 uppercase tracking-widest">
+                Manifest Payload
+              </label>
+              <span
+                className={`text-xs font-bold px-3 py-1 rounded-md border ${
+                  payloadExceeded
+                    ? 'bg-rose-50 border-rose-200 text-rose-700'
+                    : 'bg-slate-100 border-slate-200 text-slate-800'
+                }`}
+                style={{ fontFamily: "'JetBrains Mono', monospace" }}
+              >
+                {currentPayload} / {activeFleet?.capacity ?? 0} kg
+              </span>
+            </div>
+            <div className="w-full bg-slate-100 rounded-full h-2 overflow-hidden shadow-inner">
+              <div
+                className={`h-2 rounded-full transition-all duration-500 ease-out ${
+                  payloadExceeded ? 'bg-rose-500' : 'bg-slate-800'
+                }`}
+                style={{
+                  width: `${Math.min((currentPayload / (activeFleet?.capacity ?? 1)) * 100, 100)}%`,
+                }}
+              />
+            </div>
+            {payloadExceeded && (
+              <p className="text-xs text-rose-600 font-semibold mt-3 flex items-center gap-2">
+                <AlertTriangle className="w-4 h-4" /> Capacity exceeded. Multi-trip split comes in Phase 4.
+              </p>
+            )}
+          </div>
+
+          {/* Stop Checklist */}
+          <div
+            className={`transition-opacity duration-300 ${
+              currentData ? 'opacity-100' : 'opacity-40 pointer-events-none'
+            }`}
+          >
+            <div className="flex justify-between items-end mb-3">
+              <label className="block text-xs font-semibold text-slate-500 uppercase tracking-widest">
+                Active Nodes
+              </label>
+              <span className="text-xs text-slate-500 font-semibold uppercase tracking-widest bg-slate-100 px-2.5 py-1 rounded-md">
+                {selectedStops.length} Selected
+              </span>
+            </div>
+            <div className="border border-slate-200 rounded-xl max-h-56 overflow-y-auto bg-white p-2 space-y-1 shadow-inner custom-scrollbar">
+              {(currentData?.stops ?? []).map((stop) => (
+                <label
+                  key={stop.id}
+                  className={`group flex items-center justify-between p-3 rounded-lg cursor-pointer transition-colors duration-150 ${
+                    selectedStops.includes(stop.id) ? 'bg-slate-50' : 'hover:bg-slate-50'
+                  }`}
+                >
+                  <div className="flex items-center gap-4">
+                    <input
+                      type="checkbox"
+                      checked={selectedStops.includes(stop.id)}
+                      onChange={() => toggleStop(stop.id)}
+                      className="w-5 h-5 rounded border-slate-300 text-slate-900 focus:ring-slate-900 cursor-pointer"
+                    />
+                    <span
+                      className={`text-[15px] tracking-tight ${
+                        selectedStops.includes(stop.id)
+                          ? 'text-slate-900 font-bold'
+                          : 'text-slate-600 font-medium group-hover:text-slate-900'
+                      }`}
+                    >
+                      {stop.name}
+                    </span>
+                  </div>
+                  <span
+                    className="text-xs text-slate-400"
+                    style={{ fontFamily: "'JetBrains Mono', monospace" }}
+                  >
+                    {PAYLOAD_PER_STOP}kg
+                  </span>
+                </label>
+              ))}
+            </div>
+          </div>
+
+          {activeError && (
+            <div className="p-4 rounded-xl border border-rose-200 bg-rose-50 text-rose-700 text-xs font-medium flex items-start gap-2">
+              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+              <span>{activeError}</span>
+            </div>
+          )}
+
+          {/* Comparison Cards */}
+          {metrics && !isCalculating && (
+            <div className="space-y-4 pt-6 border-t border-slate-200">
+              <div className="p-5 rounded-xl border border-slate-200 bg-white relative shadow-sm">
+                <div className="flex justify-between items-center mb-4">
+                  <span className="text-xs font-bold text-slate-500 uppercase tracking-widest">
+                    Naive Route
+                  </span>
+                  <span
+                    className="text-[11px] font-bold text-slate-500 uppercase tracking-widest bg-slate-100 px-3 py-1 rounded-full border border-slate-200"
+                    style={{ fontFamily: "'JetBrains Mono', monospace" }}
+                  >
+                    {metrics.naive.time} min · Dotted
+                  </span>
+                </div>
+                <div className="grid grid-cols-3 gap-4 text-center divide-x divide-slate-100">
+                  <div>
+                    <p className="text-[11px] text-slate-400 uppercase tracking-widest mb-1 font-bold">Dist</p>
+                    <p className="font-bold text-slate-700 text-lg" style={{ fontFamily: "'JetBrains Mono', monospace" }}>
+                      {metrics.naive.dist} <span className="text-xs font-normal text-slate-400">km</span>
+                    </p>
+                  </div>
+                  <div>
+                    <p className="text-[11px] text-slate-400 uppercase tracking-widest mb-1 font-bold">Cost</p>
+                    <p className="font-bold text-slate-700 text-lg" style={{ fontFamily: "'JetBrains Mono', monospace" }}>
+                      ₹{metrics.naive.cost}
+                    </p>
+                  </div>
+                  <div>
+                    <p className="text-[11px] text-slate-400 uppercase tracking-widest mb-1 font-bold">CO₂</p>
+                    <p className="font-bold text-slate-700 text-lg" style={{ fontFamily: "'JetBrains Mono', monospace" }}>
+                      {metrics.naive.co2} <span className="text-xs font-normal text-slate-400">kg</span>
+                    </p>
+                  </div>
+                </div>
+              </div>
+
+              <div className="p-5 rounded-xl border border-slate-900 bg-slate-900 text-white relative shadow-xl">
+                <div className="flex justify-between items-center mb-4">
+                  <span className="text-xs font-bold text-slate-300 uppercase tracking-widest flex items-center gap-2">
+                    <Zap className="w-4 h-4 text-amber-400" /> Optimized
+                    {metrics.pctSaved > 0 && (
+                      <span className="text-[10px] text-emerald-300 bg-emerald-950 border border-emerald-800 px-2 py-0.5 rounded-full">
+                        -{metrics.pctSaved}%
+                      </span>
+                    )}
+                  </span>
+                  <span
+                    className="text-[11px] font-bold text-emerald-400 uppercase tracking-widest bg-emerald-900/30 px-3 py-1 rounded-full border border-emerald-800/50"
+                    style={{ fontFamily: "'JetBrains Mono', monospace" }}
+                  >
+                    {metrics.optimized.time} min · Solid
+                  </span>
+                </div>
+                <div className="grid grid-cols-3 gap-4 text-center divide-x divide-slate-700">
+                  <div>
+                    <p className="text-[11px] text-slate-400 uppercase tracking-widest mb-1 font-bold">Dist</p>
+                    <p className="font-bold text-white text-xl leading-none" style={{ fontFamily: "'JetBrains Mono', monospace" }}>
+                      {metrics.optimized.dist} <span className="text-xs font-normal text-slate-400">km</span>
+                    </p>
+                  </div>
+                  <div>
+                    <p className="text-[11px] text-slate-400 uppercase tracking-widest mb-1 font-bold">Cost</p>
+                    <p className="font-bold text-white text-xl leading-none" style={{ fontFamily: "'JetBrains Mono', monospace" }}>
+                      ₹{metrics.optimized.cost}
+                    </p>
+                  </div>
+                  <div>
+                    <p className="text-[11px] text-slate-400 uppercase tracking-widest mb-1 font-bold">CO₂</p>
+                    <p className="font-bold text-emerald-400 text-xl leading-none" style={{ fontFamily: "'JetBrains Mono', monospace" }}>
+                      {metrics.optimized.co2}{' '}
+                      <span className="text-xs font-normal text-emerald-600/70">kg</span>
+                    </p>
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
+        </div>
+
+        <div className="px-6 lg:px-8 py-4 border-t border-slate-200 bg-slate-50 flex items-center justify-between z-10">
+          <div className="flex items-center gap-3">
+            {isCalculating ? (
+              <Loader2 className="w-5 h-5 animate-spin text-slate-500" />
+            ) : (
+              <Activity
+                className={`w-5 h-5 ${
+                  activeCity && selectedVehicle ? 'text-emerald-500' : 'text-slate-400'
+                }`}
+              />
+            )}
+            <span
+              className={`text-xs font-bold uppercase tracking-widest ${
+                isCalculating
+                  ? 'text-slate-500'
+                  : activeCity && selectedVehicle
+                    ? 'text-slate-900'
+                    : 'text-slate-400'
+              }`}
+            >
+              {isCalculating
+                ? 'Fetching Routes...'
+                : activeCity && selectedVehicle
+                  ? 'System Ready'
+                  : 'System Standby'}
+            </span>
+          </div>
+        </div>
+      </aside>
+
+      {/* RIGHT SIDE: Map View */}
+      <main className="flex-1 relative bg-slate-100 min-h-[45vh]">
+        {isCalculating && (
+          <div className="absolute inset-0 z-30 bg-slate-100/50 backdrop-blur-sm flex items-center justify-center">
+            <div className="flex flex-col items-center gap-4 bg-white px-8 py-6 rounded-2xl shadow-xl border border-slate-200">
+              <Loader2 className="w-8 h-8 text-slate-900 animate-spin" />
+              <span className="font-bold text-slate-600 tracking-widest uppercase text-xs">
+                Loading Route Comparison
+              </span>
+            </div>
+          </div>
+        )}
+
+        {MAPS_API_KEY ? (
+          <APIProvider apiKey={MAPS_API_KEY}>
+            <Map
+              defaultCenter={{ lat: 21.1458, lng: 79.0882 }}
+              defaultZoom={5}
+              gestureHandling="greedy"
+              disableDefaultUI={false}
+            >
+              <MapController activeCityData={currentData} />
+              <DualRoutingEngine
+                activeCityData={currentData}
+                selectedStopIds={selectedStops}
+                requestKey={requestKey}
+                onResult={setRouteResult}
+                onError={setRouteError}
+              />
+            </Map>
+          </APIProvider>
+        ) : (
+          <div className="h-full w-full flex items-center justify-center p-8 text-center">
+            <div className="max-w-md bg-white border border-slate-200 rounded-2xl p-6 shadow-sm">
+              <AlertTriangle className="w-8 h-8 text-amber-500 mx-auto mb-3" />
+              <h2 className="text-lg font-bold text-slate-900 mb-1">Missing Google Maps Key</h2>
+              <p className="text-sm text-slate-600">
+                Copy <code className="bg-slate-100 px-1.5 py-0.5 rounded">.env.example</code> to{' '}
+                <code className="bg-slate-100 px-1.5 py-0.5 rounded">.env</code> at the repo root
+                and add <code className="bg-slate-100 px-1.5 py-0.5 rounded">VITE_GOOGLE_MAPS_API_KEY</code>.
+              </p>
+            </div>
+          </div>
+        )}
+      </main>
+    </div>
+  )
+}
