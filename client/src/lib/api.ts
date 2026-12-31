@@ -21,6 +21,8 @@ export interface HubDto {
   mapAsset: string;
 }
 
+export type HubSummary = HubDto;
+
 export interface StopDto {
   id: string;
   hubId: string;
@@ -145,4 +147,74 @@ export async function deleteVehicle(id: string): Promise<{ deleted: boolean; id:
     `/api/vehicles/${encodeURIComponent(id)}`,
     { method: 'DELETE' },
   );
+}
+
+export interface AnalyticsTotals {
+  totalRuns: number;
+  totalNaiveDistanceKm: number;
+  totalOptimizedDistanceKm: number;
+  distanceSavedKm: number;
+  distanceSavedPct: number;
+  totalNaiveCost: number;
+  totalOptimizedCost: number;
+  costSaved: number;
+  costSavedPct: number;
+  totalNaiveCo2Kg: number;
+  totalOptimizedCo2Kg: number;
+  co2SavedKg: number;
+  co2SavedPct: number;
+}
+
+export interface AnalyticsDailyPoint {
+  date: string;
+  runs: number;
+  naiveDistanceKm: number;
+  optimizedDistanceKm: number;
+  naiveCost: number;
+  optimizedCost: number;
+  naiveCo2Kg: number;
+  optimizedCo2Kg: number;
+}
+
+export interface AnalyticsHubBreakdown {
+  hubId: string;
+  hubName: string;
+  runs: number;
+  totals: {
+    naiveDistanceKm: number;
+    optimizedDistanceKm: number;
+    naiveCost: number;
+    optimizedCost: number;
+    naiveCo2Kg: number;
+    optimizedCo2Kg: number;
+  };
+  savings: {
+    distanceSavedKm: number;
+    distanceSavedPct: number;
+    costSaved: number;
+    costSavedPct: number;
+    co2SavedKg: number;
+    co2SavedPct: number;
+  };
+}
+
+export interface AnalyticsSummary {
+  window: {
+    days: number;
+    anchorDate: string | null;
+    startDate: string | null;
+    hubId: string | null;
+  };
+  totals: AnalyticsTotals;
+  dailySeries: AnalyticsDailyPoint[];
+  hubBreakdown: AnalyticsHubBreakdown[];
+}
+
+export function fetchAnalyticsSummary(params: {
+  days: number;
+  hubId?: string;
+}): Promise<AnalyticsSummary> {
+  const search = new URLSearchParams({ days: String(params.days) });
+  if (params.hubId) search.set('hubId', params.hubId);
+  return apiRequest<AnalyticsSummary>(`/api/analytics/summary?${search.toString()}`);
 }

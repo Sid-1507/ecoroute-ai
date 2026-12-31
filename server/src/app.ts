@@ -7,6 +7,7 @@ import cors from 'cors';
 import cookieParser from 'cookie-parser';
 import { healthRouter } from './routes/health';
 import { authRouter } from './routes/auth';
+import { analyticsRouter } from './routes/analytics';
 
 dotenv.config({ path: path.resolve(__dirname, '../../.env') });
 
@@ -25,6 +26,7 @@ app.use('/api/health', healthRouter);
 app.use('/api/auth', authRouter);
 app.use('/api/hubs', hubsRouter);
 app.use('/api/vehicles', vehiclesRouter);
+app.use('/api/analytics', analyticsRouter);
 
 app.use('/api', (_req, res) => {
   res.status(404).json({ error: 'Endpoint not found' });
