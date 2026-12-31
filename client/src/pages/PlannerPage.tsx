@@ -10,33 +10,47 @@ import {
   Truck,
   Zap,
 } from 'lucide-react'
-import { FLEET, HUB_DATA, PAYLOAD_PER_STOP } from '../data/fleetAndHubs'
+import { PAYLOAD_PER_STOP } from '../data/fleetAndHubs'
+import vanImg from '../assets/van.png'
+import heavyImg from '../assets/heavy.png'
+import reeferImg from '../assets/reefer.png'
+import dieselImg from '../assets/diesel.png'
+import tnMap from '../assets/tn-map.png'
+import gjMap from '../assets/gj-map.png'
 import type {
   HubData,
   RawRouteStats,
   RouteError,
   RouteResult,
   Stop,
-  Vehicle,
-  VehicleKey,
   VehicleMetrics,
 } from '../types'
 import { computeRoutes } from '../lib/routesApi'
+import {
+  ApiError,
+  fetchHubs,
+  fetchHubStops,
+  fetchVehicles,
+  type HubDto,
+  type StopDto,
+  type VehicleDto,
+  type VehicleImageKey,
+} from '../lib/api'
 
-function renderVehicleIcon(id: VehicleKey) {
-  switch (id) {
-    case 'ev-light':
+function renderVehicleIcon(imageKey: VehicleImageKey) {
+  switch (imageKey) {
+    case 'van':
       return <BatteryMedium className="w-5 h-5 text-slate-400" />
-    case 'ev-heavy':
+    case 'heavy':
       return <Truck className="w-5 h-5 text-slate-400" />
-    case 'ev-reefer':
+    case 'reefer':
       return <Leaf className="w-5 h-5 text-slate-400" />
-    case 'diesel-legacy':
+    case 'diesel':
       return <AlertTriangle className="w-5 h-5 text-slate-400" />
   }
 }
 
-function formatMetrics(raw: RawRouteStats, vehicle: Vehicle): VehicleMetrics {
+function formatMetrics(raw: RawRouteStats, vehicle: { costPerKm: number; co2PerKm: number }): VehicleMetrics {
   return {
     dist: raw.distanceKm.toFixed(1),
     time: raw.timeMin,
@@ -325,15 +339,102 @@ function DualRoutingEngine({
 
 const MAPS_API_KEY = import.meta.env.VITE_GOOGLE_MAPS_API_KEY
 
+function getHubMapImage(mapAsset: string) {
+  if (mapAsset.includes('gj')) return gjMap
+  return tnMap
+}
+
+function getVehicleImage(imageKey: VehicleImageKey) {
+  if (imageKey === 'heavy') return heavyImg
+  if (imageKey === 'reefer') return reeferImg
+  if (imageKey === 'diesel') return dieselImg
+  return vanImg
+}
+
 export default function App() {
+  const [hubs, setHubs] = useState<HubDto[]>([])
+  const [vehicles, setVehicles] = useState<VehicleDto[]>([])
+  const [activeStops, setActiveStops] = useState<StopDto[]>([])
   const [activeCity, setActiveCity] = useState<string | null>(null)
-  const [selectedVehicle, setSelectedVehicle] = useState<VehicleKey | null>(null)
+  const [selectedVehicle, setSelectedVehicle] = useState<string | null>(null)
   const [selectedStops, setSelectedStops] = useState<string[]>([])
   const [routeResult, setRouteResult] = useState<RouteResult | null>(null)
   const [routeError, setRouteError] = useState<RouteError | null>(null)
+  const [hubsLoading, setHubsLoading] = useState(true)
+  const [vehiclesLoading, setVehiclesLoading] = useState(true)
+  const [stopsLoading, setStopsLoading] = useState(false)
+  const [hubsError, setHubsError] = useState<string | null>(null)
+  const [vehiclesError, setVehiclesError] = useState<string | null>(null)
+  const [stopsError, setStopsError] = useState<string | null>(null)
 
-  const currentData = activeCity ? HUB_DATA[activeCity] : null
-  const activeFleet = selectedVehicle ? FLEET[selectedVehicle] : null
+  const loadHubs = async () => {
+    setHubsLoading(true)
+    setHubsError(null)
+    try {
+      const nextHubs = await fetchHubs()
+      setHubs(nextHubs)
+      setActiveCity((current) => current && nextHubs.some((hub) => hub.id === current)
+        ? current
+        : (nextHubs[0]?.id ?? null))
+    } catch (err) {
+      setHubsError(err instanceof ApiError ? err.message : 'Could not load logistics hubs.')
+    } finally {
+      setHubsLoading(false)
+    }
+  }
+
+  const loadVehicles = async () => {
+    setVehiclesLoading(true)
+    setVehiclesError(null)
+    try {
+      const nextVehicles = await fetchVehicles()
+      setVehicles(nextVehicles)
+      setSelectedVehicle((current) =>
+        current && nextVehicles.some((vehicle) => vehicle.id === current && vehicle.status === 'active')
+          ? current
+          : null,
+      )
+    } catch (err) {
+      setVehiclesError(err instanceof ApiError ? err.message : 'Could not load vehicles.')
+    } finally {
+      setVehiclesLoading(false)
+    }
+  }
+
+  useEffect(() => {
+    void loadHubs()
+    void loadVehicles()
+  }, [])
+
+  useEffect(() => {
+    if (!activeCity) {
+      setActiveStops([])
+      return
+    }
+    setStopsLoading(true)
+    setStopsError(null)
+    setSelectedStops([])
+    setRouteResult(null)
+    setRouteError(null)
+    void fetchHubStops(activeCity)
+      .then((data) => setActiveStops(data.stops))
+      .catch((err) => setStopsError(err instanceof ApiError ? err.message : 'Could not load hub stops.'))
+      .finally(() => setStopsLoading(false))
+  }, [activeCity])
+
+  const activeHub = hubs.find((hub) => hub.id === activeCity) ?? null
+  const activeFleet = vehicles.find((vehicle) => vehicle.id === selectedVehicle && vehicle.status === 'active') ?? null
+  const currentData: HubData | null = activeHub
+    ? {
+        mapImage: getHubMapImage(activeHub.mapAsset),
+        depot: {
+          lat: activeHub.depotLat,
+          lng: activeHub.depotLng,
+          name: activeHub.depotName,
+        },
+        stops: activeStops.map((stop) => ({ id: stop.id, name: stop.name, lat: stop.lat, lng: stop.lng })),
+      }
+    : null
 
   const requestKey =
     currentData && selectedStops.length >= 2 && MAPS_API_KEY
@@ -345,7 +446,7 @@ export default function App() {
   const isCalculating = Boolean(requestKey && !activeResult && !activeError)
 
   const currentPayload = selectedStops.length * PAYLOAD_PER_STOP
-  const payloadExceeded = activeFleet ? currentPayload > activeFleet.capacity : false
+  const payloadExceeded = activeFleet ? currentPayload > activeFleet.capacityKg : false
 
   const metrics = useMemo(() => {
     if (!activeResult || !activeFleet) return null
@@ -404,19 +505,52 @@ export default function App() {
         </div>
 
         <div className="flex-1 overflow-y-auto px-6 lg:px-8 py-6 space-y-8 custom-scrollbar">
+          {(hubsError || vehiclesError || stopsError) && (
+            <div className="space-y-2">
+              {hubsError && (
+                <div className="p-3 rounded-xl border border-rose-200 bg-rose-50 text-rose-700 text-xs flex items-center justify-between gap-3">
+                  <span className="flex items-center gap-2"><AlertTriangle className="w-4 h-4" /> {hubsError}</span>
+                  <button type="button" onClick={() => void loadHubs()} className="px-2.5 py-1.5 rounded-lg border border-rose-200 bg-white font-bold">Retry</button>
+                </div>
+              )}
+              {vehiclesError && (
+                <div className="p-3 rounded-xl border border-rose-200 bg-rose-50 text-rose-700 text-xs flex items-center justify-between gap-3">
+                  <span className="flex items-center gap-2"><AlertTriangle className="w-4 h-4" /> {vehiclesError}</span>
+                  <button type="button" onClick={() => void loadVehicles()} className="px-2.5 py-1.5 rounded-lg border border-rose-200 bg-white font-bold">Retry</button>
+                </div>
+              )}
+              {stopsError && (
+                <div className="p-3 rounded-xl border border-rose-200 bg-rose-50 text-rose-700 text-xs flex items-center justify-between gap-3">
+                  <span className="flex items-center gap-2"><AlertTriangle className="w-4 h-4" /> {stopsError}</span>
+                  <button type="button" onClick={() => {
+                    if (activeCity) {
+                      setStopsLoading(true)
+                      setStopsError(null)
+                      void fetchHubStops(activeCity)
+                        .then((data) => setActiveStops(data.stops))
+                        .catch((err) => setStopsError(err instanceof ApiError ? err.message : 'Could not load hub stops.'))
+                        .finally(() => setStopsLoading(false))
+                    }
+                  }} className="px-2.5 py-1.5 rounded-lg border border-rose-200 bg-white font-bold">Retry</button>
+                </div>
+              )}
+            </div>
+          )}
           {/* Hub Selector */}
           <div>
             <label className="block text-xs font-semibold text-slate-500 uppercase tracking-widest mb-3">
               Logistics Hub
             </label>
             <div className="grid grid-cols-2 gap-4">
-              {Object.keys(HUB_DATA).map((city) => {
-                const isSelected = activeCity === city
+              {hubsLoading ? (
+                <div className="col-span-2 h-24 flex items-center justify-center text-sm text-slate-500 gap-2"><Loader2 className="w-4 h-4 animate-spin" /> Loading hubs…</div>
+              ) : hubs.map((hub) => {
+                const isSelected = activeCity === hub.id
                 return (
                   <button
-                    key={city}
+                    key={hub.id}
                     type="button"
-                    onClick={() => handleCityChange(city)}
+                    onClick={() => handleCityChange(hub.id)}
                     className={`group flex items-center justify-between h-24 rounded-xl border overflow-hidden text-left transition-all duration-200 ease-in-out ${
                       isSelected
                         ? 'border-slate-900 ring-2 ring-slate-900 shadow-md bg-slate-50'
@@ -432,7 +566,7 @@ export default function App() {
                           isSelected ? 'text-slate-900' : 'text-slate-700'
                         }`}
                       >
-                        {city.split(' ')[0]}
+                        {hub.name.split(' ')[0]}
                       </span>
                     </div>
                     <div
@@ -443,8 +577,8 @@ export default function App() {
                       }`}
                     >
                       <img
-                        src={HUB_DATA[city].mapImage}
-                        alt={`${city} map`}
+                        src={getHubMapImage(hub.mapAsset)}
+                        alt={`${hub.name} map`}
                         className={`w-full h-full object-contain opacity-90 transition-transform duration-300 ease-out ${
                           isSelected
                             ? 'scale-[1.3] opacity-100'
@@ -464,7 +598,9 @@ export default function App() {
               Assign Vehicle
             </label>
             <div className="grid grid-cols-2 gap-4">
-              {Object.values(FLEET).map((vehicle) => {
+              {vehiclesLoading ? (
+                <div className="col-span-2 h-24 flex items-center justify-center text-sm text-slate-500 gap-2"><Loader2 className="w-4 h-4 animate-spin" /> Loading fleet…</div>
+              ) : vehicles.filter((vehicle) => vehicle.status === 'active').map((vehicle) => {
                 const isSelected = selectedVehicle === vehicle.id
                 return (
                   <button
@@ -479,7 +615,7 @@ export default function App() {
                   >
                     <div className="h-20 w-full overflow-hidden bg-slate-100 relative border-b border-slate-100">
                       <img
-                        src={vehicle.image}
+                        src={getVehicleImage(vehicle.imageKey)}
                         alt={vehicle.name}
                         className={`w-full h-full object-cover transition-transform duration-500 ease-out ${
                           isSelected ? 'scale-105' : 'scale-100 group-hover:scale-105'
@@ -500,14 +636,14 @@ export default function App() {
                         >
                           {vehicle.name}
                         </span>
-                        {renderVehicleIcon(vehicle.id)}
+                        {renderVehicleIcon(vehicle.imageKey)}
                       </div>
                       <div
                         className="text-[11px] font-semibold text-slate-500 flex justify-between uppercase tracking-widest"
                         style={{ fontFamily: "'JetBrains Mono', monospace" }}
                       >
                         <span className={payloadExceeded && isSelected ? 'text-rose-600 font-bold' : ''}>
-                          {vehicle.capacity}kg
+                          {vehicle.capacityKg}kg
                         </span>
                         <span>₹{vehicle.costPerKm}/km</span>
                       </div>
@@ -536,7 +672,7 @@ export default function App() {
                 }`}
                 style={{ fontFamily: "'JetBrains Mono', monospace" }}
               >
-                {currentPayload} / {activeFleet?.capacity ?? 0} kg
+                {currentPayload} / {activeFleet?.capacityKg ?? 0} kg
               </span>
             </div>
             <div className="w-full bg-slate-100 rounded-full h-2 overflow-hidden shadow-inner">
@@ -545,7 +681,7 @@ export default function App() {
                   payloadExceeded ? 'bg-rose-500' : 'bg-slate-800'
                 }`}
                 style={{
-                  width: `${Math.min((currentPayload / (activeFleet?.capacity ?? 1)) * 100, 100)}%`,
+                  width: `${Math.min((currentPayload / (activeFleet?.capacityKg ?? 1)) * 100, 100)}%`,
                 }}
               />
             </div>
@@ -571,7 +707,9 @@ export default function App() {
               </span>
             </div>
             <div className="border border-slate-200 rounded-xl max-h-56 overflow-y-auto bg-white p-2 space-y-1 shadow-inner custom-scrollbar">
-              {(currentData?.stops ?? []).map((stop) => (
+              {stopsLoading ? (
+                <div className="h-20 flex items-center justify-center text-sm text-slate-500 gap-2"><Loader2 className="w-4 h-4 animate-spin" /> Loading stops…</div>
+              ) : (currentData?.stops ?? []).map((stop) => (
                 <label
                   key={stop.id}
                   className={`group flex items-center justify-between p-3 rounded-lg cursor-pointer transition-colors duration-150 ${
