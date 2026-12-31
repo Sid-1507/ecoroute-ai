@@ -4,6 +4,7 @@ import { ProtectedRoute } from './components/ProtectedRoute';
 import { AppShell } from './components/AppShell';
 import { LoginPage } from './pages/LoginPage';
 import PlannerPage from './pages/PlannerPage';
+import LiveMonitorPage from './pages/LiveMonitorPage';
 
 function FleetPlaceholder() {
   return (
@@ -29,6 +30,7 @@ export default function App() {
             <Route element={<AppShell />}>
               <Route path="/" element={<PlannerPage />} />
               <Route path="/fleet" element={<FleetPlaceholder />} />
+              <Route path="/live" element={<LiveMonitorPage />} />
             </Route>
           </Route>
 
