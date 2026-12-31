@@ -1,5 +1,5 @@
 import { NavLink, Outlet, useNavigate } from 'react-router-dom';
-import { BarChart3, LogOut, Map as MapIcon, Route as RouteIcon, Truck } from 'lucide-react';
+import { BarChart3, LogOut, Map as MapIcon, Radio, Route as RouteIcon, Truck } from 'lucide-react';
 import { useAuth } from '../hooks/useAuth';
 
 const ROLE_STYLES = {
@@ -50,6 +50,10 @@ export function AppShell() {
             <NavLink to="/analytics" className={navLinkClass}>
               <BarChart3 className="w-3.5 h-3.5" />
               Analytics
+            </NavLink>
+            <NavLink to="/live" className={navLinkClass}>
+              <Radio className="w-3.5 h-3.5" />
+              Live
             </NavLink>
           </nav>
         </div>
