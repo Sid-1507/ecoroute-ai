@@ -1,5 +1,21 @@
 @import "tailwindcss";
 
+.form-input {
+  width: 100%;
+  border: 1px solid #e2e8f0;
+  border-radius: 0.75rem;
+  background: #ffffff;
+  padding: 0.625rem 0.875rem;
+  font-size: 0.875rem;
+  color: #0f172a;
+  outline: none;
+}
+
+.form-input:focus {
+  border-color: #0f172a;
+  box-shadow: 0 0 0 2px #0f172a;
+}
+
 .custom-scrollbar::-webkit-scrollbar {
   width: 6px;
 }
