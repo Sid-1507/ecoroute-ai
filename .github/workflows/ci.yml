@@ -13,9 +13,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Build server image
-        run: docker build -t ecoroute-server ./server
+        run: docker build -t milewise-server ./server
       - name: Build client image
-        run: docker build -t ecoroute-client --build-arg VITE_GOOGLE_MAPS_API_KEY=dummy-ci-key ./client
+        run: docker build -t milewise-client --build-arg VITE_GOOGLE_MAPS_API_KEY=dummy-ci-key ./client
   server:
     runs-on: ubuntu-latest
     defaults:

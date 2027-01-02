@@ -24,6 +24,7 @@ export interface ComputeRoutesOptions {
   destination: RoutesApiLatLng
   waypoints: RoutesApiLatLng[]
   optimizeWaypoints: boolean
+  signal?: AbortSignal
 }
 
 interface RoutesApiLegResponse {
@@ -87,10 +88,33 @@ export function decodeEncodedPolyline(encodedPolyline: string): RoutesApiLatLng[
     const longitudeDelta = result & 1 ? ~(result >> 1) : result >> 1
     longitude += longitudeDelta
 
-    path.push({ lat: latitude / 1e5, lng: longitude / 1e5 })
+    const point = { lat: latitude / 1e5, lng: longitude / 1e5 }
+    if (
+      Number.isFinite(point.lat) &&
+      Number.isFinite(point.lng) &&
+      point.lat >= -90 &&
+      point.lat <= 90 &&
+      point.lng >= -180 &&
+      point.lng <= 180
+    ) {
+      const previous = path[path.length - 1]
+      if (!previous || previous.lat !== point.lat || previous.lng !== point.lng) {
+        path.push(point)
+      }
+    }
   }
 
   return path
+}
+
+export class RoutesApiError extends Error {
+  status: number
+
+  constructor(status: number, message: string) {
+    super(message)
+    this.name = 'RoutesApiError'
+    this.status = status
+  }
 }
 
 export async function computeRoutes({
@@ -99,6 +123,7 @@ export async function computeRoutes({
   destination,
   waypoints,
   optimizeWaypoints,
+  signal,
 }: ComputeRoutesOptions): Promise<RoutesApiResult> {
   if (!apiKey) {
     throw new Error('Google Routes API key is missing. Set VITE_GOOGLE_MAPS_API_KEY.')
@@ -129,6 +154,7 @@ export async function computeRoutes({
     'https://routes.googleapis.com/directions/v2:computeRoutes',
     {
       method: 'POST',
+      signal,
       headers: {
         'Content-Type': 'application/json',
         'X-Goog-Api-Key': apiKey,
@@ -143,7 +169,7 @@ export async function computeRoutes({
   if (!response.ok) {
     const status = data.error?.status ?? String(response.status)
     const message = data.error?.message ?? response.statusText ?? 'Routes API request failed'
-    throw new Error(`Routes API error (${status}): ${message}`)
+    throw new RoutesApiError(response.status, `Routes API error (${status}): ${message}`)
   }
 
   const route = data.routes?.[0]

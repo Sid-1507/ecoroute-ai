@@ -8,7 +8,7 @@ const server = http.createServer(app);
 const wss = attachLiveWebSocket(server);
 
 server.listen(port, () => {
-  console.log(`EcoRoute API listening on http://localhost:${port}`);
+  console.log(`MileWise API listening on http://localhost:${port}`);
 });
 
 let shuttingDown = false;
