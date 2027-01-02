@@ -4,18 +4,47 @@ services:
     container_name: ecoroute-db
     restart: unless-stopped
     environment:
-      POSTGRES_USER: ecoroute
-      POSTGRES_PASSWORD: ecoroute_dev
-      POSTGRES_DB: ecoroute
+      POSTGRES_USER: ${POSTGRES_USER:-ecoroute}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-ecoroute_dev}
+      POSTGRES_DB: ${POSTGRES_DB:-ecoroute}
     ports:
       - "5432:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ecoroute -d ecoroute"]
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-ecoroute} -d ${POSTGRES_DB:-ecoroute}"]
       interval: 5s
       timeout: 5s
       retries: 10
+
+  # Start the full application stack with: docker compose --profile fullstack up --build
+  server:
+    profiles: ["fullstack"]
+    build:
+      context: ./server
+    environment:
+      NODE_ENV: production
+      PORT: 5000
+      DATABASE_URL: postgresql://${POSTGRES_USER:-ecoroute}:${POSTGRES_PASSWORD:-ecoroute_dev}@db:5432/${POSTGRES_DB:-ecoroute}
+      DATABASE_SSL: "false"
+      JWT_SECRET: ${JWT_SECRET:-}
+      CLIENT_ORIGIN: ${CLIENT_ORIGIN:-http://localhost:8080}
+    depends_on:
+      db:
+        condition: service_healthy
+    ports:
+      - "5000:5000"
+
+  client:
+    profiles: ["fullstack"]
+    build:
+      context: ./client
+      args:
+        VITE_GOOGLE_MAPS_API_KEY: ${VITE_GOOGLE_MAPS_API_KEY:-}
+    depends_on:
+      - server
+    ports:
+      - "8080:80"
 
 volumes:
   pgdata:
