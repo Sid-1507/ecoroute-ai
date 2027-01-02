@@ -35,7 +35,7 @@ export function AppShell() {
             <div className="p-1.5 bg-slate-900 rounded-md text-white">
               <RouteIcon className="w-4 h-4" strokeWidth={2.5} />
             </div>
-            <span className="font-bold text-base tracking-tight text-slate-900">EcoRoute AI</span>
+            <span className="font-bold text-base tracking-tight text-slate-900">MileWise</span>
           </div>
 
           <nav className="flex items-center gap-1.5">

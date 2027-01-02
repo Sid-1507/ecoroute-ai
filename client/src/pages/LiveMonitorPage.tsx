@@ -148,13 +148,44 @@ function MapLiveView({
   const map = useMap();
   const vehicleMarkers = useRef<Map<string, google.maps.Marker>>(new globalThis.Map());
   const loopRef = useRef<google.maps.Polyline | null>(null);
+  const lastFittedHubId = useRef<string | null>(null);
 
   useEffect(() => {
     if (!map) return;
-    const bounds = new google.maps.LatLngBounds();
-    bounds.extend({ lat: hub.depotLat, lng: hub.depotLng });
-    hub.stops.forEach((stop) => bounds.extend({ lat: stop.lat, lng: stop.lng }));
-    map.fitBounds(bounds, 48);
+    if (lastFittedHubId.current !== hub.id) {
+      lastFittedHubId.current = hub.id;
+      const points = [
+        { lat: hub.depotLat, lng: hub.depotLng },
+        ...hub.stops.map((stop) => ({ lat: stop.lat, lng: stop.lng })),
+      ];
+      const uniquePoints = points.filter((point, index, all) =>
+        all.findIndex((candidate) =>
+          candidate.lat === point.lat && candidate.lng === point.lng,
+        ) === index,
+      );
+
+      if (uniquePoints.length === 1) {
+        map.setCenter(uniquePoints[0]);
+        map.setZoom(14);
+      } else {
+        const latitudes = uniquePoints.map((point) => point.lat);
+        const longitudes = uniquePoints.map((point) => point.lng);
+        const latSpan = Math.max(...latitudes) - Math.min(...latitudes);
+        const lngSpan = Math.max(...longitudes) - Math.min(...longitudes);
+        if (latSpan < 0.001 && lngSpan < 0.001) {
+          map.setCenter(uniquePoints[0]);
+          map.setZoom(14);
+        } else {
+          const bounds = new google.maps.LatLngBounds();
+          uniquePoints.forEach((point) => bounds.extend(point));
+          map.fitBounds(bounds, 48);
+          google.maps.event.addListenerOnce(map, 'idle', () => {
+            const zoom = map.getZoom();
+            if (zoom !== undefined && zoom > 16) map.setZoom(16);
+          });
+        }
+      }
+    }
 
     if (loopRef.current) loopRef.current.setMap(null);
     loopRef.current = new google.maps.Polyline({

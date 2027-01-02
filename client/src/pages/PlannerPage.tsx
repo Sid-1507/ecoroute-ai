@@ -25,7 +25,7 @@ import type {
   Stop,
   VehicleMetrics,
 } from '../types'
-import { computeRoutes } from '../lib/routesApi'
+import { computeRoutes, RoutesApiError, type RoutesApiResult } from '../lib/routesApi'
 import {
   ApiError,
   fetchHubs,
@@ -68,73 +68,31 @@ function extractRouteStats(route: { distanceKm: number; timeMin: number }): RawR
 
 interface MapControllerProps {
   activeCityData: HubData | null
+  activeHubId: string | null
 }
 
-function MapController({ activeCityData }: MapControllerProps) {
+function MapController({ activeCityData, activeHubId }: MapControllerProps) {
   const map = useMap()
-  const hasAnimatedIn = useRef(false)
+  const lastHubId = useRef<string | null>(null)
 
   useEffect(() => {
     if (!map) return
 
-    const timeouts: number[] = []
-    const intervals: number[] = []
-
-    const scheduleTimeout = (fn: () => void, ms: number) => {
-      const id = window.setTimeout(fn, ms)
-      timeouts.push(id)
-    }
-
-    const scheduleInterval = (fn: () => void, ms: number) => {
-      const id = window.setInterval(fn, ms)
-      intervals.push(id)
-      return id
-    }
-
-    if (!activeCityData) {
+    if (!activeCityData || !activeHubId) {
+      if (lastHubId.current !== null) {
+        lastHubId.current = null
+      }
       map.setCenter({ lat: 21.1458, lng: 79.0882 })
       map.setZoom(5)
-      hasAnimatedIn.current = false
       return
     }
 
-    const zoomInToCity = () => {
-      let z = map.getZoom() ?? 6
-      const id = scheduleInterval(() => {
-        if (z >= 12) {
-          window.clearInterval(id)
-        } else {
-          z += 1
-          map.setZoom(z)
-        }
-      }, 120)
+    if (lastHubId.current !== activeHubId) {
+      lastHubId.current = activeHubId
+      map.setCenter(activeCityData.depot)
+      map.setZoom(12)
     }
-
-    if (!hasAnimatedIn.current) {
-      hasAnimatedIn.current = true
-      scheduleTimeout(() => {
-        map.panTo(activeCityData.depot)
-        scheduleTimeout(zoomInToCity, 600)
-      }, 300)
-    } else {
-      let currentZoom = map.getZoom() ?? 12
-      const zoomOutId = scheduleInterval(() => {
-        if (currentZoom <= 6) {
-          window.clearInterval(zoomOutId)
-          map.panTo(activeCityData.depot)
-          scheduleTimeout(zoomInToCity, 1000)
-        } else {
-          currentZoom -= 1
-          map.setZoom(currentZoom)
-        }
-      }, 80)
-    }
-
-    return () => {
-      timeouts.forEach((id) => window.clearTimeout(id))
-      intervals.forEach((id) => window.clearInterval(id))
-    }
-  }, [map, activeCityData])
+  }, [map, activeCityData, activeHubId])
 
   return null
 }
@@ -143,21 +101,20 @@ interface DualRoutingEngineProps {
   activeCityData: HubData | null
   selectedStopIds: string[]
   requestKey: string | null
-  onResult: (result: RouteResult) => void
-  onError: (error: RouteError) => void
+  routePair: [RoutesApiResult, RoutesApiResult] | null
 }
 
 function DualRoutingEngine({
   activeCityData,
   selectedStopIds,
   requestKey,
-  onResult,
-  onError,
+  routePair,
 }: DualRoutingEngineProps) {
   const map = useMap()
+  const lastFittedRouteKey = useRef<string | null>(null)
 
   useEffect(() => {
-    if (!map || !activeCityData || !requestKey || selectedStopIds.length < 2) {
+    if (!map || !activeCityData || !requestKey || !routePair || selectedStopIds.length < 2) {
       return
     }
 
@@ -168,23 +125,14 @@ function DualRoutingEngine({
     let animatedLine: google.maps.Polyline | null = null
 
     const infoWindow = new google.maps.InfoWindow()
-
     const selectedStops: Stop[] = selectedStopIds
       .map((id) => activeCityData.stops.find((s) => s.id === id))
       .filter((s): s is Stop => Boolean(s))
 
-    const waypoints = selectedStops.map((stop) => ({ lat: stop.lat, lng: stop.lng }))
     const origin = { lat: activeCityData.depot.lat, lng: activeCityData.depot.lng }
-    const apiKey = import.meta.env.VITE_GOOGLE_MAPS_API_KEY
+    const [naiveRes, optRes] = routePair
 
-    Promise.all([
-      computeRoutes({ apiKey: apiKey ?? '', origin, destination: origin, waypoints, optimizeWaypoints: false }),
-      computeRoutes({ apiKey: apiKey ?? '', origin, destination: origin, waypoints, optimizeWaypoints: true }),
-    ])
-      .then(([naiveRes, optRes]) => {
-        if (isCancelled) return
-
-        const naiveLine = new google.maps.Polyline({
+    const naiveLine = new google.maps.Polyline({
           map,
           path: naiveRes.path,
           strokeColor: '#94a3b8',
@@ -205,10 +153,10 @@ function DualRoutingEngine({
             },
           ],
         })
-        polylines.push(naiveLine)
+    polylines.push(naiveLine)
 
-        const order = optRes.optimizedIntermediateWaypointIndex
-        const depotMarker = new google.maps.Marker({
+    const order = optRes.optimizedIntermediateWaypointIndex
+    const depotMarker = new google.maps.Marker({
           position: origin,
           map,
           label: {
@@ -235,9 +183,9 @@ function DualRoutingEngine({
           )
           infoWindow.open(map, depotMarker)
         })
-        markers.push(depotMarker)
+    markers.push(depotMarker)
 
-        for (let i = 0; i < selectedStops.length; i += 1) {
+    for (let i = 0; i < selectedStops.length; i += 1) {
           const stopIndex = order[i] ?? i
           const stopData = selectedStops[stopIndex]
           if (!stopData) continue
@@ -275,10 +223,10 @@ function DualRoutingEngine({
             )
             infoWindow.open(map, marker)
           })
-          markers.push(marker)
-        }
+      markers.push(marker)
+    }
 
-        animatedLine = new google.maps.Polyline({
+    animatedLine = new google.maps.Polyline({
           map,
           strokeColor: '#0f172a',
           strokeWeight: 5,
@@ -286,44 +234,57 @@ function DualRoutingEngine({
           zIndex: 50,
           path: [],
         })
-        polylines.push(animatedLine)
+    polylines.push(animatedLine)
 
-        const fullPath = optRes.path
-        let currentStep = 0
-        const animationSpeed = Math.max(2, Math.floor(fullPath.length / 45))
+    const fullPath = optRes.path
+    let currentStep = 0
+    const animationSpeed = Math.max(2, Math.floor(fullPath.length / 45))
 
-        const drawFrame = () => {
-          if (isCancelled || !animatedLine) return
-          currentStep += animationSpeed
-          if (currentStep < fullPath.length) {
-            animatedLine.setPath(fullPath.slice(0, currentStep))
-            rafId = window.requestAnimationFrame(drawFrame)
-          } else {
-            animatedLine.setPath(fullPath)
-          }
-        }
+    const drawFrame = () => {
+      if (isCancelled || !animatedLine) return
+      currentStep += animationSpeed
+      if (currentStep < fullPath.length) {
+        animatedLine.setPath(fullPath.slice(0, currentStep))
         rafId = window.requestAnimationFrame(drawFrame)
+      } else {
+        animatedLine.setPath(fullPath)
+      }
+    }
+    rafId = window.requestAnimationFrame(drawFrame)
 
-        const bounds = new google.maps.LatLngBounds()
-        for (const point of [...naiveRes.path, ...optRes.path]) {
-          bounds.extend(point)
-        }
-        map.fitBounds(bounds)
+    const distinctPoints = [...naiveRes.path, ...optRes.path].filter(
+          (point, index, points) =>
+            Number.isFinite(point.lat) &&
+            Number.isFinite(point.lng) &&
+            points.findIndex((candidate) =>
+              candidate.lat === point.lat && candidate.lng === point.lng,
+            ) === index,
+        )
 
-        onResult({
-          key: requestKey,
-          naive: extractRouteStats(naiveRes),
-          optimized: extractRouteStats(optRes),
-        })
-      })
-      .catch((err: unknown) => {
-        if (isCancelled) return
-        const message =
-          err instanceof Error
-            ? err.message
-            : 'Routing request failed. Check your Maps API key and Routes API quota.'
-        onError({ key: requestKey, message })
-      })
+    if (lastFittedRouteKey.current !== requestKey && distinctPoints.length > 0) {
+          lastFittedRouteKey.current = requestKey
+          if (distinctPoints.length === 1) {
+            map.setCenter(distinctPoints[0])
+            map.setZoom(14)
+          } else {
+            const latitudes = distinctPoints.map((point) => point.lat)
+            const longitudes = distinctPoints.map((point) => point.lng)
+            const latSpan = Math.max(...latitudes) - Math.min(...latitudes)
+            const lngSpan = Math.max(...longitudes) - Math.min(...longitudes)
+            if (latSpan < 0.001 && lngSpan < 0.001) {
+              map.setCenter(distinctPoints[0])
+              map.setZoom(14)
+            } else {
+              const bounds = new google.maps.LatLngBounds()
+              distinctPoints.forEach((point) => bounds.extend(point))
+              map.fitBounds(bounds, 48)
+              google.maps.event.addListenerOnce(map, 'idle', () => {
+                const zoom = map.getZoom()
+                if (zoom !== undefined && zoom > 16) map.setZoom(16)
+              })
+            }
+          }
+    }
 
     return () => {
       isCancelled = true
@@ -332,7 +293,7 @@ function DualRoutingEngine({
       markers.forEach((m) => m.setMap(null))
       polylines.forEach((polyline) => polyline.setMap(null))
     }
-  }, [map, activeCityData, selectedStopIds, requestKey, onResult, onError])
+  }, [map, activeCityData, selectedStopIds, requestKey, routePair])
 
   return null
 }
@@ -360,6 +321,12 @@ export default function App() {
   const [selectedStops, setSelectedStops] = useState<string[]>([])
   const [routeResult, setRouteResult] = useState<RouteResult | null>(null)
   const [routeError, setRouteError] = useState<RouteError | null>(null)
+  const [routePair, setRoutePair] = useState<[RoutesApiResult, RoutesApiResult] | null>(null)
+  const [calculationRequestKey, setCalculationRequestKey] = useState<string | null>(null)
+  const [isCalculating, setIsCalculating] = useState(false)
+  const inFlightRef = useRef(false)
+  const abortRef = useRef<AbortController | null>(null)
+  const memoryRouteCacheRef = useRef<globalThis.Map<string, [RoutesApiResult, RoutesApiResult]>>(new globalThis.Map())
   const [hubsLoading, setHubsLoading] = useState(true)
   const [vehiclesLoading, setVehiclesLoading] = useState(true)
   const [stopsLoading, setStopsLoading] = useState(false)
@@ -406,6 +373,10 @@ export default function App() {
     void loadVehicles()
   }, [])
 
+  useEffect(() => () => {
+    abortRef.current?.abort()
+  }, [])
+
   useEffect(() => {
     if (!activeCity) {
       setActiveStops([])
@@ -414,6 +385,9 @@ export default function App() {
     setStopsLoading(true)
     setStopsError(null)
     setSelectedStops([])
+    setCalculationRequestKey(null)
+    setIsCalculating(false)
+    setRoutePair(null)
     setRouteResult(null)
     setRouteError(null)
     void fetchHubStops(activeCity)
@@ -436,14 +410,20 @@ export default function App() {
       }
     : null
 
-  const requestKey =
-    currentData && selectedStops.length >= 2 && MAPS_API_KEY
-      ? `${activeCity}:${selectedStops.join(',')}`
-      : null
+  const routeConfigurationKey = useMemo(() => {
+    if (!activeCity || !selectedVehicle || selectedStops.length < 2) return null
+    const orderedCoordinates = selectedStops
+      .map((id) => activeStops.find((stop) => stop.id === id))
+      .filter((stop): stop is StopDto => Boolean(stop))
+      .map((stop) => `${stop.id}:${stop.lat.toFixed(6)},${stop.lng.toFixed(6)}`)
+      .join('|')
+    return `${activeCity}|vehicle:${selectedVehicle}|stops:${orderedCoordinates}|mode:naive-and-optimized`
+  }, [activeCity, activeStops, selectedStops, selectedVehicle])
 
-  const activeResult = routeResult && routeResult.key === requestKey ? routeResult : null
-  const activeError = routeError && routeError.key === requestKey ? routeError.message : null
-  const isCalculating = Boolean(requestKey && !activeResult && !activeError)
+  const activeResult =
+    routeResult && routeResult.key === routeConfigurationKey ? routeResult : null
+  const activeError =
+    routeError && routeError.key === routeConfigurationKey ? routeError.message : null
 
   const currentPayload = selectedStops.length * PAYLOAD_PER_STOP
   const payloadExceeded = activeFleet ? currentPayload > activeFleet.capacityKg : false
@@ -464,18 +444,148 @@ export default function App() {
   }, [activeResult, activeFleet])
 
   const handleCityChange = (city: string) => {
+    abortRef.current?.abort()
+    inFlightRef.current = false
     setActiveCity(city)
     setSelectedStops([])
+    setCalculationRequestKey(null)
+    setIsCalculating(false)
+    setRoutePair(null)
     setRouteResult(null)
     setRouteError(null)
   }
 
   const toggleStop = (id: string) => {
+    abortRef.current?.abort()
+    inFlightRef.current = false
     setSelectedStops((prev) =>
       prev.includes(id) ? prev.filter((s) => s !== id) : [...prev, id],
     )
+    setCalculationRequestKey(null)
+    setIsCalculating(false)
+    setRoutePair(null)
     setRouteResult(null)
     setRouteError(null)
+  }
+
+  const handleVehicleChange = (vehicleId: string) => {
+    abortRef.current?.abort()
+    inFlightRef.current = false
+    setSelectedVehicle(vehicleId)
+    setCalculationRequestKey(null)
+    setIsCalculating(false)
+    setRoutePair(null)
+    setRouteResult(null)
+    setRouteError(null)
+  }
+
+  const handleCalculateRoute = () => {
+    if (!routeConfigurationKey || !MAPS_API_KEY || inFlightRef.current) return
+
+    const cacheKey = `ecoroute:routes:v1:${routeConfigurationKey}`
+    const cached =
+      memoryRouteCacheRef.current.get(routeConfigurationKey) ??
+      (() => {
+        try {
+          const raw = window.sessionStorage.getItem(cacheKey)
+          return raw ? JSON.parse(raw) as [RoutesApiResult, RoutesApiResult] : null
+        } catch {
+          return null
+        }
+      })()
+
+    setRouteResult(null)
+    setRouteError(null)
+
+    if (cached) {
+      memoryRouteCacheRef.current.set(routeConfigurationKey, cached)
+      setRoutePair(cached)
+      setRouteResult({
+        key: routeConfigurationKey,
+        naive: extractRouteStats(cached[0]),
+        optimized: extractRouteStats(cached[1]),
+      })
+      setCalculationRequestKey(routeConfigurationKey)
+      setIsCalculating(false)
+      return
+    }
+
+    if (!activeHub) return
+
+    const orderedStops = selectedStops
+      .map((id) => activeStops.find((stop) => stop.id === id))
+      .filter((stop): stop is StopDto => Boolean(stop))
+    const origin = { lat: activeHub.depotLat, lng: activeHub.depotLng }
+    const waypoints = orderedStops.map((stop) => ({ lat: stop.lat, lng: stop.lng }))
+    const controller = new AbortController()
+    abortRef.current = controller
+    inFlightRef.current = true
+    setIsCalculating(true)
+    setCalculationRequestKey(routeConfigurationKey)
+
+    const timeoutId = window.setTimeout(() => {
+      controller.abort()
+      console.warn('Google Routes API request timed out after 20 seconds.')
+    }, 20000)
+
+    void Promise.all([
+      computeRoutes({
+        apiKey: MAPS_API_KEY,
+        origin,
+        destination: origin,
+        waypoints,
+        optimizeWaypoints: false,
+        signal: controller.signal,
+      }),
+      computeRoutes({
+        apiKey: MAPS_API_KEY,
+        origin,
+        destination: origin,
+        waypoints,
+        optimizeWaypoints: true,
+        signal: controller.signal,
+      }),
+    ])
+      .then(([naive, optimized]) => {
+        if (controller.signal.aborted) return
+        memoryRouteCacheRef.current.set(routeConfigurationKey, [naive, optimized])
+        try {
+          window.sessionStorage.setItem(cacheKey, JSON.stringify([naive, optimized]))
+        } catch {
+          // The in-memory cache remains usable if session storage is unavailable.
+        }
+        setRoutePair([naive, optimized])
+        setRouteResult({
+          key: routeConfigurationKey,
+          naive: extractRouteStats(naive),
+          optimized: extractRouteStats(optimized),
+        })
+      })
+      .catch((err: unknown) => {
+        if (controller.signal.aborted) return
+        let message: string
+        if (err instanceof RoutesApiError && err.status === 403) {
+          console.warn('Google Routes API request blocked with HTTP 403.')
+          message = 'Google Routes API access is forbidden (403). Check API key restrictions and billing.'
+        } else if (err instanceof RoutesApiError && err.status === 429) {
+          console.warn('Google Routes API request blocked with HTTP 429.')
+          message = 'Google Routes API quota or rate limit reached (429). No automatic retry was attempted.'
+        } else {
+          message =
+            err instanceof Error
+              ? err.message
+              : 'Routing request failed. Check your Maps API key and Routes API quota.'
+        }
+        setRouteError({ key: routeConfigurationKey, message })
+      })
+      .finally(() => {
+        window.clearTimeout(timeoutId)
+        if (abortRef.current === controller) {
+          inFlightRef.current = false
+          abortRef.current = null
+          setIsCalculating(false)
+        }
+      })
   }
 
   return (
@@ -490,7 +600,7 @@ export default function App() {
             <div className="p-2 bg-slate-900 rounded-lg text-white">
               <RouteIcon className="w-6 h-6" strokeWidth={2.5} />
             </div>
-            <h1 className="text-2xl font-bold tracking-tight text-slate-900">EcoRoute AI</h1>
+            <h1 className="text-2xl font-bold tracking-tight text-slate-900">MileWise</h1>
           </div>
           <div className="inline-flex items-center gap-2 px-2.5 py-1 bg-slate-100 border border-slate-200 text-slate-600 rounded text-xs font-semibold tracking-widest uppercase">
             <span
@@ -606,7 +716,7 @@ export default function App() {
                   <button
                     key={vehicle.id}
                     type="button"
-                    onClick={() => setSelectedVehicle(vehicle.id)}
+                    onClick={() => handleVehicleChange(vehicle.id)}
                     className={`group flex flex-col rounded-xl border overflow-hidden text-left transition-all duration-200 ease-in-out ${
                       isSelected
                         ? 'border-slate-900 ring-2 ring-slate-900 shadow-md'
@@ -743,6 +853,20 @@ export default function App() {
               ))}
             </div>
           </div>
+
+          <button
+            type="button"
+            onClick={handleCalculateRoute}
+            disabled={!routeConfigurationKey || !MAPS_API_KEY || isCalculating}
+            className="w-full inline-flex items-center justify-center gap-2 px-4 py-3 rounded-xl bg-slate-900 text-white text-xs font-bold uppercase tracking-widest disabled:cursor-not-allowed disabled:opacity-40"
+          >
+            {isCalculating ? (
+              <Loader2 className="w-4 h-4 animate-spin" />
+            ) : (
+              <RouteIcon className="w-4 h-4" />
+            )}
+            {isCalculating ? 'Calculating Route' : 'Calculate Route'}
+          </button>
 
           {activeError && (
             <div className="p-4 rounded-xl border border-rose-200 bg-rose-50 text-rose-700 text-xs font-medium flex items-start gap-2">
@@ -882,13 +1006,12 @@ export default function App() {
               gestureHandling="greedy"
               disableDefaultUI={false}
             >
-              <MapController activeCityData={currentData} />
+              <MapController activeCityData={currentData} activeHubId={activeCity} />
               <DualRoutingEngine
                 activeCityData={currentData}
                 selectedStopIds={selectedStops}
-                requestKey={requestKey}
-                onResult={setRouteResult}
-                onError={setRouteError}
+                requestKey={calculationRequestKey}
+                routePair={routePair}
               />
             </Map>
           </APIProvider>

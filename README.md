@@ -1,8 +1,8 @@
-# EcoRoute AI
+# MileWise
 
 An end-to-end route optimization, fleet operations, analytics, and live driver-monitoring platform for Chennai VIT Zone and Surat Diamond Bourse.
 
-[![CI](https://github.com/Sid-1507/ecoroute-ai/actions/workflows/ci.yml/badge.svg)](https://github.com/Sid-1507/ecoroute-ai/actions/workflows/ci.yml)
+[![CI](https://github.com/Sid-1507/milewise/actions/workflows/ci.yml/badge.svg)](https://github.com/Sid-1507/milewise/actions/workflows/ci.yml)
 
 ## Core Features
 
@@ -64,6 +64,12 @@ The seed script creates these local accounts with the shared password `Demo@1234
 | Driver | `driver@ecoroute.demo` | `Demo@1234` |
 
 ## Local Setup
+
+Clone the repository:
+
+```powershell
+git clone https://github.com/Sid-1507/milewise.git
+```
 
 No `.env.example` file exists in the repository. Create a root `.env` containing placeholder or local values for the variables referenced by the application:
 

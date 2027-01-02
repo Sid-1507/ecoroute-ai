@@ -101,7 +101,7 @@ export function LoginPage() {
           <div className="p-2.5 bg-white/10 border border-white/15 rounded-xl">
             <RouteIcon className="w-6 h-6 text-emerald-400" strokeWidth={2.5} />
           </div>
-          <span className="text-2xl font-bold tracking-tight">EcoRoute AI</span>
+          <span className="text-2xl font-bold tracking-tight">MileWise</span>
         </div>
 
         <div className="space-y-6 max-w-md">
@@ -144,7 +144,7 @@ export function LoginPage() {
             <div className="p-2 bg-slate-900 rounded-lg text-white">
               <RouteIcon className="w-5 h-5" strokeWidth={2.5} />
             </div>
-            <span className="text-xl font-bold tracking-tight text-slate-900">EcoRoute AI</span>
+            <span className="text-xl font-bold tracking-tight text-slate-900">MileWise</span>
           </div>
 
           <div>
